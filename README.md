@@ -77,6 +77,67 @@ Tailscale 网络命名空间。OCS 配置中的地址必须保持为
 `127.0.0.1`；不要在 Compose 中添加 `extra_hosts`，它与
 `network_mode: service:tailscale` 不兼容。
 
+## PostgreSQL 答案缓存
+
+同一题目再次出现时，服务优先从 PostgreSQL 缓存直接返回已存答案，不再调用
+模型；未命中才走原有 L1/L2/Jev 路由，成功后自动写入缓存。数据库不可用
+（连接失败、超时、驱动缺失）时记录一条错误日志并跳过缓存，答题流程与
+旧版完全一致，不会中断。
+
+```dotenv
+ANSWER_CACHE_ENABLED=true
+ANSWER_CACHE_DSN=postgresql://用户名:密码@主机:5432/数据库名
+ANSWER_CACHE_TTL_HOURS=720
+ANSWER_CACHE_CONNECT_TIMEOUT=5
+```
+
+未配置 DSN 或 `ANSWER_CACHE_ENABLED=false` 时缓存自动停用，不产生任何
+数据库连接。DSN 含密码，只写在 `.env` 中；日志只输出异常类型，不输出
+连接串与异常详情。依赖为 `psycopg[binary]>=3.2`（psycopg 3 同步驱动，
+与 Flask 的同步请求模型匹配；asyncpg 需要事件循环，不适合本服务）。
+
+### 缓存键归一化
+
+键 = SHA-256(归一化题干 + \x1f + 归一化选项 + \x1f + 题型)。归一化规则
+（`answer_cache.py` 的 `normalize_text`）：
+
+1. Unicode NFKC：统一全角/半角标点与空白（，→, ＃→# ？→? １２３→123）。
+2. casefold：统一英文大小写。
+3. 连续空白（换行、制表符、全角空格）折叠为单个空格，再去除首尾空白。
+   保留语义空格：内部单个空格参与键，多连续空格折叠为一个。
+
+选项与题型参与键：同一题干在不同选项集合或题型下答案与格式可能不同。
+空题目在进入缓存前已被 `/search` 以 400 拒绝；归一化后题干+选项合计超过
+2000 字符的超长题不入缓存（仍正常作答）。
+
+### 表结构与维护
+
+表 `answer_cache` 在首次成功连接时自动创建，无需手动迁移：
+
+| 列 | 说明 |
+| --- | --- |
+| cache_key | 归一化缓存键（SHA-256），PRIMARY KEY |
+| question / options / question_type | 原题目、选项与题型 |
+| answer / analysis | 缓存的答案与解析 |
+| model | 生成该答案的模型标识（含路由来源） |
+| created_at / expires_at | 创建时间与过期时间（TIMESTAMPTZ） |
+| hit_count | 命中次数，每次命中原子 +1 |
+
+`expires_at` 上有索引。过期条目读取时直接视为未命中，并在每次写入时顺带
+清理。并发未命中由 `INSERT ... ON CONFLICT (cache_key) DO UPDATE` 去重，
+同一键始终只有一行。
+
+### 主动失效
+
+```bash
+# 清空全部缓存
+curl -X POST https://ocs-llm-answer:5000/cache/invalidate -H 'Content-Type: application/json' -d '{}'
+# 按 64 位十六进制缓存键删除单条
+curl -X POST https://ocs-llm-answer:5000/cache/invalidate -H 'Content-Type: application/json' -d '{"key": "<cache_key>"}'
+```
+
+返回 `{"code": 1, "removed": N}`；缓存未启用返回 400，数据库不可用返回 503。
+
 ## 模型升级与独立复核
 
 纯文字题原有各题型 Prompt、system 消息、JSON `answer` / `analysis` 要求和

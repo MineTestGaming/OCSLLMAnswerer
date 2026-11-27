@@ -5,3 +5,4 @@ python-dotenv
 colorama
 regex
 typesafe-sdk==0.7.1
+psycopg[binary]>=3.2

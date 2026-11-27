@@ -15,6 +15,7 @@ from flask import Flask, jsonify, request, send_file
 from flask_cors import CORS
 from openai import OpenAI
 
+from answer_cache import AnswerCache, make_cache_key
 from image_input import ImageAccessError, label_image_options, prepare_images
 from jev_router import JevRouter
 from model_router import InvalidAnswer, ModelRouter, RoutingConfig
@@ -292,6 +293,10 @@ def log_model_calls(attempts):
         print(f"{attempt['model']}: {result}", file=CONSOLE_STREAM, flush=True)
 
 
+# PostgreSQL 答案缓存：配置来自 .env（ANSWER_CACHE_*），DSN 为空时自动停用。
+answer_cache = AnswerCache.from_env(log_error=log_error)
+
+
 # 题型映射
 TYPE_MAPPING = {
     "single": "单选题",
@@ -497,6 +502,17 @@ def search_answer():
         if not title.strip():
             return jsonify({"code": 0, "msg": "题目为空"}), 400
 
+        # 题目缓存：命中直接返回，未命中走原有模型路由，成功后写回缓存。
+        cache_key = make_cache_key(title, options, q_type) if answer_cache.enabled else None
+        cached = answer_cache.get(cache_key) if cache_key else None
+        if cached:
+            log_info("PostgreSQL 缓存命中")
+            log_response(cached["answer"], cached["analysis"])
+            return jsonify(
+                {"code": 1, "question": title,
+                 "answer": cached["answer"], "analysis": cached["analysis"]}
+            )
+
         # 获取中文题型名称用于日志显示
         display_type = TYPE_MAPPING.get(q_type, q_type)
         log_request(title, options, display_type)
@@ -540,6 +556,12 @@ def search_answer():
 
         log_response(answer, analysis)
 
+        if cache_key:
+            answer_cache.put(
+                cache_key, title, options, q_type, answer, analysis,
+                result.get("_meta", {}).get("model", ""),
+            )
+
         return jsonify(
             {"code": 1, "question": title, "answer": answer, "analysis": analysis}
         )
@@ -547,6 +569,30 @@ def search_answer():
     except Exception as e:
         log_error(f"服务器内部错误: {e}")
         return jsonify({"code": 0, "msg": str(e)}), 500
+
+
+@app.route("/cache/invalidate", methods=["POST"])
+def invalidate_answer_cache():
+    """主动失效缓存：{} 或不含 key 时清空全部；{"key": "..."} 删除单条。"""
+    if not answer_cache.enabled:
+        return jsonify({"code": 0, "msg": "缓存未启用"}), 400
+    data = request.get_json(force=True, silent=True)
+    if data is None:
+        try:
+            data = json.loads(request.data)
+        except Exception:
+            data = None
+    if data is None:
+        data = {}
+    if not isinstance(data, dict):
+        return jsonify({"code": 0, "msg": "JSON 数据必须为对象"}), 400
+    key = data.get("key")
+    if key is not None and not isinstance(key, str):
+        return jsonify({"code": 0, "msg": "key 必须为字符串"}), 400
+    removed = answer_cache.invalidate(key)
+    if removed < 0:
+        return jsonify({"code": 0, "msg": "缓存数据库不可用"}), 503
+    return jsonify({"code": 1, "removed": removed})
 
 
 @app.route("/ocs.user.js")
